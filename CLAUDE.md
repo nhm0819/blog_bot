@@ -27,6 +27,7 @@ naver-blog-bot/
 ├── requirements.txt
 │
 ├── scripts/
+│   ├── config.py                    # 중앙 설정 관리 (경로, 환경변수, 상수)
 │   ├── collect_news.py              # RSS·NewsAPI로 오늘의 뉴스 수집
 │   ├── collect_market.py            # 코스피·환율·주요 종목 수집
 │   └── post_naver.py                # Playwright 포스팅 자동화
@@ -47,6 +48,10 @@ naver-blog-bot/
 NAVER_USERNAME=네이버_아이디
 NAVER_PASSWORD=네이버_비밀번호
 NEWS_API_KEY=newsapi_키_선택사항
+HEADLESS=true
+DRY_RUN=false
+MAX_ARTICLES=10
+MAX_RETRIES=2
 ```
 
 ---
