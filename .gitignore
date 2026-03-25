@@ -1,0 +1,13 @@
+.env
+.venv/
+data/raw/*
+data/posts/*
+logs/*.png
+logs/history.json
+__pycache__/
+*.pyc
+
+# Keep .gitkeep files
+!data/raw/.gitkeep
+!data/posts/.gitkeep
+!logs/.gitkeep
