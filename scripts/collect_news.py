@@ -9,29 +9,26 @@ import argparse
 import ipaddress
 import json
 import re
+import socket
 import time
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import feedparser
 import requests
 from bs4 import BeautifulSoup
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
-
-MAX_ARTICLES = 10
-SNIPPET_LENGTH = 500
-REQUEST_DELAY = 1.0
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    )
-}
+from config import (
+    DATA_RAW_DIR,
+    MAX_ARTICLES,
+    REQUEST_DELAY,
+    REQUEST_HEADERS,
+    SNIPPET_LENGTH,
+)
 
 
 def make_safe_filename(topic: str) -> str:
@@ -46,7 +43,11 @@ _PRIVATE_RANGES = [
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("::ffff:0:0/96"),
 ]
 
 
@@ -57,10 +58,25 @@ def _is_safe_url(url: str) -> bool:
         if parsed.scheme not in ("http", "https"):
             return False
         host = parsed.hostname or ""
-        addr = ipaddress.ip_address(host)
-        return not any(addr in net for net in _PRIVATE_RANGES)
-    except ValueError:
-        # 호스트가 IP가 아닌 도메인이면 안전하다고 간주
+
+        # 호스트가 IP 주소인 경우 직접 검증
+        try:
+            addr = ipaddress.ip_address(host)
+            return not any(addr in net for net in _PRIVATE_RANGES)
+        except ValueError:
+            pass
+
+        # 도메인인 경우 DNS 조회 후 실제 IP가 사설 대역인지 검증
+        try:
+            addrinfos = socket.getaddrinfo(host, None)
+            for addrinfo in addrinfos:
+                ip_str = addrinfo[4][0]
+                addr = ipaddress.ip_address(ip_str)
+                if any(addr in net for net in _PRIVATE_RANGES):
+                    return False
+        except (socket.gaierror, OSError):
+            pass
+
         return True
     except Exception:
         return False
@@ -71,14 +87,16 @@ def fetch_content_snippet(url: str) -> str:
     if not _is_safe_url(url):
         return ""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
+        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=10)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
 
         for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
             tag.decompose()
 
-        article = soup.find("article") or soup.find("div", class_=re.compile(r"article|content|body"))
+        article = soup.find("article") or soup.find(
+            "div", class_=re.compile(r"article|content|body")
+        )
         target = article if article else soup.body
         if target is None:
             return ""
@@ -131,6 +149,9 @@ def main():
     DATA_RAW_DIR.mkdir(parents=True, exist_ok=True)
 
     result = collect_news(args.topic)
+
+    if len(result["articles"]) == 0:
+        print("경고: 수집된 기사가 0건입니다. 키워드를 확인하세요.")
 
     safe_topic = make_safe_filename(args.topic)
     today = date.today().isoformat()

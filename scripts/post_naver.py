@@ -8,20 +8,26 @@ Playwright를 이용한 네이버 블로그 자동 포스팅 스크립트.
 import argparse
 import asyncio
 import json
-import os
 import random
 import re
 import sys
-from datetime import date
+import traceback
+from datetime import date, datetime
 from pathlib import Path
 
-from dotenv import load_dotenv
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from playwright.async_api import async_playwright
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOGS_DIR = PROJECT_ROOT / "logs"
-
-load_dotenv(PROJECT_ROOT / ".env")
+from config import (
+    DRY_RUN,
+    HEADLESS,
+    LOGS_DIR,
+    MAX_RETRIES,
+    NAVER_PASSWORD,
+    NAVER_USERNAME,
+    validate_env,
+)
 
 
 def random_delay() -> float:
@@ -76,18 +82,36 @@ def update_history(filepath: str, success: bool, screenshot: str = ""):
         json.dump(history, f, ensure_ascii=False, indent=2)
 
 
+def _log_error(error: Exception):
+    """에러 정보를 logs/error.log에 기록한다. 비밀번호 등 민감 정보는 제외한다."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    error_log_path = LOGS_DIR / "error.log"
+
+    error_msg = traceback.format_exc()
+    # 민감 정보 마스킹
+    if NAVER_PASSWORD:
+        error_msg = error_msg.replace(NAVER_PASSWORD, "****")
+    if NAVER_USERNAME:
+        error_msg = error_msg.replace(NAVER_USERNAME, "****")
+
+    # str(error)도 동일하게 마스킹
+    error_str = str(error)
+    if NAVER_PASSWORD:
+        error_str = error_str.replace(NAVER_PASSWORD, "****")
+    if NAVER_USERNAME:
+        error_str = error_str.replace(NAVER_USERNAME, "****")
+
+    timestamp = datetime.now().isoformat()
+    entry = f"[{timestamp}] {type(error).__name__}: {error_str}\n{error_msg}\n"
+
+    with open(error_log_path, "a", encoding="utf-8") as f:
+        f.write(entry)
+
+
 async def post_to_naver(title: str, body: str, tags: list[str]):
     """Playwright로 네이버 블로그에 글을 발행한다."""
-    username = os.getenv("NAVER_USERNAME")
-    password = os.getenv("NAVER_PASSWORD")
-
-    if not username or not password:
-        print("오류: .env 파일에 NAVER_USERNAME, NAVER_PASSWORD를 설정하세요.")
-        sys.exit(1)
-
     async with async_playwright() as p:
-        headless = os.getenv("HEADLESS", "true").lower() != "false"
-        browser = await p.chromium.launch(headless=headless)
+        browser = await p.chromium.launch(headless=HEADLESS)
         context = await browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -104,9 +128,9 @@ async def post_to_naver(title: str, body: str, tags: list[str]):
             await page.wait_for_load_state("networkidle")
             await page.wait_for_timeout(int(random_delay() * 1000))
 
-            await page.fill("#id", username)
+            await page.fill("#id", NAVER_USERNAME)
             await page.wait_for_timeout(int(random_delay() * 1000))
-            await page.fill("#pw", password)
+            await page.fill("#pw", NAVER_PASSWORD)
             await page.wait_for_timeout(int(random_delay() * 1000))
             await page.click("#log\\.login")
             await page.wait_for_load_state("networkidle")
@@ -119,8 +143,7 @@ async def post_to_naver(title: str, body: str, tags: list[str]):
                 await page.wait_for_timeout(30000)
 
             # 2. 블로그 글쓰기 페이지 이동
-            blog_url = f"https://blog.naver.com/{username}"
-            write_url = f"https://blog.naver.com/{username}/postwrite"
+            write_url = f"https://blog.naver.com/{NAVER_USERNAME}/postwrite"
             await page.goto(write_url)
             await page.wait_for_load_state("networkidle")
             await page.wait_for_timeout(3000)
@@ -164,7 +187,10 @@ async def post_to_naver(title: str, body: str, tags: list[str]):
             await page.wait_for_timeout(2000)
 
             # 발행 확인 (공개 설정 팝업)
-            confirm_btn = "button.confirm_btn, button:has-text('발행'), button:has-text('확인')"
+            confirm_btn = (
+                "button.confirm_btn, button:has-text('발행'), "
+                "button:has-text('확인')"
+            )
             try:
                 await page.click(confirm_btn, timeout=5000)
             except Exception:
@@ -178,12 +204,13 @@ async def post_to_naver(title: str, body: str, tags: list[str]):
             screenshot_path = str(LOGS_DIR / f"screenshot_{date.today()}.png")
             await page.screenshot(path=screenshot_path)
 
-            print(f"포스팅 완료!")
+            print("포스팅 완료!")
             print(f"스크린샷: {screenshot_path}")
             return True, screenshot_path
 
-        except Exception:
+        except Exception as exc:
             print("포스팅 중 오류가 발생했습니다.")
+            _log_error(exc)
             error_screenshot = str(LOGS_DIR / f"error_{date.today()}.png")
             try:
                 await page.screenshot(path=error_screenshot)
@@ -193,6 +220,17 @@ async def post_to_naver(title: str, body: str, tags: list[str]):
 
         finally:
             await browser.close()
+
+
+def post_with_retry(title: str, body: str, tags: list[str]):
+    """post_to_naver를 MAX_RETRIES번까지 재시도한다."""
+    for attempt in range(1, MAX_RETRIES + 2):  # 최초 1회 + 재시도 MAX_RETRIES회
+        success, screenshot = asyncio.run(post_to_naver(title, body, tags))
+        if success:
+            return success, screenshot
+        if attempt <= MAX_RETRIES:
+            print(f"재시도 {attempt}/{MAX_RETRIES}...")
+    return False, ""
 
 
 def main():
@@ -210,7 +248,14 @@ def main():
     print(f"본문: {len(body)}자")
     print(f"태그: {', '.join(tags)}")
 
-    success, screenshot = asyncio.run(post_to_naver(title, body, tags))
+    if DRY_RUN:
+        print("dry-run 모드: 포스팅을 건너뜁니다.")
+        update_history(str(filepath), True)
+        return
+
+    validate_env()
+
+    success, screenshot = post_with_retry(title, body, tags)
     update_history(str(filepath), success, screenshot)
 
     if not success:
